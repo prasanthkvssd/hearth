@@ -1,12 +1,20 @@
 # Hearth
 
-A small desktop app that runs your local development servers, and lets coding agents (Claude Code, Codex) start them through MCP instead of spawning their own.
+A minimal control panel for local dev servers, built for working with several AI coding agents at once.
 
-- One dashboard for every dev server, with verified URLs, ports and logs.
-- Agents call `ensure_running` and get a URL back. Servers stay visible after the agent exits.
-- Quitting the app stops everything it started. No daemon, no menu bar.
+![Hearth dashboard](docs/screenshot.png)
 
-Small on purpose: a Rust core on Tauri and serde, and a dependency-free Node bridge. macOS-first; Linux and Windows code exists but is untested. No published binaries: build from source.
+When multiple agents work on your projects, each tends to start its own servers on its own ports, and you lose track of what is running. Hearth gives you and your agents one shared interface: agents start and stop servers through MCP, and you see every server in one window.
+
+- **One interface.** Agents (Claude Code, Codex) call `ensure_running` and get a verified URL. Another agent reuses the running server instead of starting a duplicate.
+- **Transparency.** Every server's state, port, URL and logs are visible, including servers started by agents that have since exited.
+- **Simple control.** Start, stop and edit servers from the dashboard. Quitting the app stops everything it started. No daemon, no menu bar.
+
+## Small enough to audit
+
+Hearth runs commands with your permissions, so it is kept small enough to read before you trust it: about 2,000 lines, a Rust core with no dependencies beyond Tauri and serde, and an MCP bridge in plain Node with no packages. Features are deliberately minimal.
+
+macOS-first; Linux and Windows code exists but is untested. No published binaries: build from source.
 
 ## Build
 
@@ -43,7 +51,9 @@ This installs `~/.local/bin/hearthctl`, registers it as an MCP server for Claude
 | `stop_service` | `hearthctl stop <id>` |
 | `get_logs` | `hearthctl logs <id> [lines]` |
 
-Switch **Agent access** off in the MCP tab to block agent calls.
+The MCP tab shows agent activity. Switch **Agent access** off there to block agent calls.
+
+![MCP tab](docs/mcp.png)
 
 ## Test
 
