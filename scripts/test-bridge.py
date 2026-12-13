@@ -1,0 +1,189 @@
+"""macOS release test against an isolated copy of the bundled desktop app."""
+import argparse
+import concurrent.futures
+import contextlib
+import json
+import os
+from pathlib import Path
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / "src-tauri/target/release/bundle/macos/DevHub.app/Contents/MacOS/devhub"
+CTL = ROOT / "bin/devhubctl.cjs"
+
+
+def eventually(check, seconds=15):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.08)
+    raise AssertionError("Timed out waiting for " + check.__name__)
+
+
+class Client:
+    def __init__(self, env):
+        self.proc = subprocess.Popen([CTL, "mcp"], env=env, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, text=True)
+        self.seq = 0
+        init = self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                        "clientInfo": {"name": "test", "version": "1"}})
+        assert "tools" in init["capabilities"]
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def send(self, msg):
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+    def rpc(self, method, params):
+        self.seq += 1
+        self.send({"jsonrpc": "2.0", "id": self.seq, "method": method, "params": params})
+        response = json.loads(self.proc.stdout.readline())
+        assert response["id"] == self.seq, response
+        return response["result"]
+
+    def tool(self, name, **args):
+        response = self.rpc("tools/call", {"name": name, "arguments": args})
+        if response.get("isError"):
+            return {"error": json.loads(response["content"][0]["text"])}
+        return response["structuredContent"]
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=5)
+
+
+@contextlib.contextmanager
+def desktop(env):
+    app = subprocess.Popen([APP], env=env)
+    try:
+        def connected():
+            assert app.poll() is None, "Desktop exited during setup"
+            return subprocess.run([CTL, "list"], env=env, capture_output=True).returncode == 0
+        eventually(connected)
+        yield
+    finally:
+        if app.poll() is None:
+            # Target this fixture's PID. Another DevHub window may be in use.
+            code = f'ObjC.import("AppKit"); $.NSRunningApplication.runningApplicationWithProcessIdentifier({app.pid}).terminate'
+            subprocess.run(["osascript", "-l", "JavaScript", "-e", code], check=True, stdout=subprocess.DEVNULL)
+            app.wait(timeout=12)
+
+
+def agent_test(runtime, env):
+    def start_agent():
+        cmd = ["codex", "exec", "--ephemeral", "--json", "--color", "never", "--sandbox", "read-only",
+               "-C", str(ROOT), "-c", "mcp_servers.devhub.env.DEVHUB_RUNTIME_DIR=" + json.dumps(str(runtime)),
+               "-c", 'mcp_servers.devhub.tools.list_services.approval_mode="approve"',
+               "-c", 'mcp_servers.devhub.tools.ensure_running.approval_mode="approve"',
+               "Start the frontend."]
+        run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=150)
+        if run.returncode:
+            raise RuntimeError("Codex release test failed: " + run.stderr[-800:])
+        events = [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")]
+        called = any("ensure_running" in json.dumps(event) and "mcp_tool_call" in json.dumps(event)
+                     for event in events)
+        assert called, "Fresh session did not invoke ensure_running via MCP"
+        return "\n".join(e.get("item", {}).get("text", "") for e in events)
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        answers = list(pool.map(lambda _: start_agent(), range(2)))
+    rows = json.loads(subprocess.check_output([CTL, "list", ROOT], env=env))["services"]
+    ready = [r for r in rows if r["name"] == "frontend" and r["state"] == "ready"]
+    assert len(ready) == 1 and all(ready[0]["url"] in answer for answer in answers), answers
+    print("Two fresh Codex agents returned the same verified frontend URL", flush=True)
+
+
+def test(temp, with_agents):
+    runtime, config = temp / "socket", temp / "config"
+    config.mkdir()
+    env = dict(os.environ, DEVHUB_CONFIG_DIR=str(config), DEVHUB_RUNTIME_DIR=str(runtime))
+    repo, worktree = temp / "project", temp / "second"
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "-C", repo, "-c", "user.name=DevHub", "-c", "user.email=test@localhost",
+                    "commit", "-q", "--allow-empty", "-m", "Fixture"], check=True)
+    subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", worktree], check=True)
+    command = f'exec {shlex.quote(sys.executable)} -u -m http.server "$PORT" --bind 127.0.0.1'
+    def service(id_, name, folder, cmd, **kwargs):
+        return dict(id=id_, name=name, folder=str(folder), command=cmd,
+                    group="Release test", port=None, port_policy="automatic") | kwargs
+
+    with socket.socket() as external:
+        external.bind(("127.0.0.1", 0))
+        external.listen()
+        fixed = external.getsockname()[1]
+        services = [
+            service("frontend", "frontend", ROOT, 'npm run dev -- --port "$PORT" --strictPort'),
+            service("web-a", "web", repo, command), service("web-b", "web", worktree, command),
+            service("taken", "fixed", repo, command, port=fixed, port_policy="fixed"),
+            service("race", "race", repo, 'echo "$PORT" > assigned; while [ ! -f go ]; do sleep .05; done; ' + command),
+            service("broken", "broken", repo, "echo startup-diagnostic >&2; exit 7"),
+        ]
+        (config / "services.json").write_text(json.dumps(services))
+        def cli(*args):
+            return json.loads(subprocess.check_output([CTL, *map(str, args)], env=env))
+        with desktop(env), contextlib.ExitStack() as stack:
+            a, b = Client(env), Client(env)
+            stack.callback(a.close)
+            stack.callback(b.close)
+            assert {t["name"] for t in a.rpc("tools/list", {})["tools"]} == {
+                "list_services", "ensure_running", "stop_service", "get_logs"}
+            if with_agents:
+                agent_test(runtime, env)
+                cli("stop", "frontend")
+            def ensure(client):
+                return client.tool("ensure_running", folder=str(ROOT), service="frontend")
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                first, second = pool.map(ensure, [a, b])
+            assert first["url"] == second["url"] and first["pid"] == second["pid"], (first, second)
+            assert urllib.request.urlopen(first["url"], timeout=3).status == 200
+            a.close()
+            assert b.tool("list_services", folder=str(ROOT))["services"] == [first]
+            for _ in range(2):
+                assert b.tool("stop_service", id="frontend")["stopped"]
+            assert cli("list", ROOT)["services"][0]["state"] == "stopped"
+            assert b.tool("ensure_running", folder=str(ROOT), service="unknown")["error"]["code"] == "service_not_registered"
+            error = b.tool("ensure_running", folder=str(repo), service="fixed")["error"]
+            assert error["code"] == "port_conflict" and str(os.getpid()) in error["message"], error
+            error = b.tool("ensure_running", folder=str(repo), service="broken")["error"]
+            assert error["code"] == "process_exited", error
+            assert "startup-diagnostic" in str(cli("logs", "broken"))
+            with socket.socket() as racer, concurrent.futures.ThreadPoolExecutor(1) as pool:
+                start = pool.submit(cli, "ensure", "race", repo)
+                eventually(lambda: (repo / "assigned").exists())
+                port = int((repo / "assigned").read_text())
+                racer.bind(("127.0.0.1", port))
+                racer.listen()
+                (repo / "go").touch()
+                recovered = start.result(timeout=12)
+                assert recovered["port"] != port and recovered["state"] == "ready"
+                assert "Trying another port" in str(cli("logs", "race"))
+            web_a = cli("ensure", "web", repo)
+            web_b = cli("ensure", "web", worktree)
+            assert web_a["id"] != web_b["id"] and web_a["port"] != web_b["port"]
+        for item in [web_a, web_b, recovered]:
+            with socket.socket() as probe:
+                assert probe.connect_ex(("127.0.0.1", item["port"])) != 0
+        with socket.create_connection(("127.0.0.1", fixed), timeout=2):
+            pass
+        closed = subprocess.run([CTL, "list"], env=env, capture_output=True, text=True)
+        assert json.loads(closed.stderr)["error"]["code"] == "devhub_unavailable"
+        with desktop(env):
+            assert "startup-diagnostic" in str(cli("logs", "broken"))
+            assert all(r["state"] == "stopped" for r in cli("list")["services"])
+    print("Passed desktop, MCP, CLI, readiness, port races, worktrees, disk logs and quit cleanup", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--agents", action="store_true", help="also run two fresh local Codex sessions")
+    with tempfile.TemporaryDirectory(prefix="devhub-test-", dir="/tmp") as tmp:
+        test(Path(tmp), parser.parse_args().agents)

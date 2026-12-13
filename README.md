@@ -1,23 +1,59 @@
 # DevHub
-Native Tauri 2 + Svelte desktop development server manager. No management HTTP server in production.
 
-## Build locally
-Install Node.js 20+ and Rust stable, plus your platform's Tauri prerequisites: https://v2.tauri.app/start/prerequisites/ . On macOS install Xcode command line tools (`xcode-select --install`). On Windows install MSVC build tools and WebView2. On Linux install the WebKitGTK and build dependencies listed in the guide.
+DevHub is a Tauri desktop app that runs local development servers. The dashboard, CLI and MCP clients use the same service registry. Closing an agent leaves its servers visible in the dashboard. Quitting DevHub stops its managed process groups.
 
-From this directory:
+## Build and open the app
+
+Install Node.js 20+, Rust stable and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS. On macOS, build the application from this checkout.
 
 ```sh
-npm install
-npm run tauri dev
-npm run tauri build
+npm ci
+npm run tauri build -- --bundles app
+open src-tauri/target/release/bundle/macos/DevHub.app
 ```
 
-Install the generated bundle from `src-tauri/target/release/bundle/`. On macOS open the DMG and drag DevHub into Applications. Local unsigned builds may require OS approval; do not disable system-wide security protections.
+You can also copy the application into Applications. For work on DevHub itself, `npm run tauri dev` runs the development build.
 
-## Usage
-Add a server, choose an absolute folder, enter a command, optionally enter a port for the browser shortcut and a group. Start/stop individually or in bulk. Logs are kept in memory (last ~2000 lines). Active ports shows OS command output, including externally started services; it does not terminate them. Configuration is stored in the OS app config directory. Quit attempts to stop managed processes.
+## Register a server
 
-Examples: `npm run dev -- --port 5173`, `uv run uvicorn main:app --reload --port 8000`, `.venv/bin/python -m uvicorn main:app --reload` (Unix). GUI-launched apps may not inherit your terminal PATH; use absolute executable paths or configure your login shell. Commands are executed by a shell with your own privileges; only enter trusted commands. Avoid commands that daemonize or detach from their process group. Windows uses cmd.exe and taskkill; Unix uses process groups. Port numbers are user-entered shortcuts, not automatically associated with services. No automatic port conflict check, tray mode, or automatic startup yet.
+Choose **Add server**, give the service a name such as `frontend`, select its worktree folder, and enter its startup command. Register each worktree once. Use commands that run in the foreground. The desktop app executes saved commands with your user permissions and shell environment.
 
-## Verification status
-Build-verified on macOS (Apple silicon, Dec 2026): compiles clean, launches, and service configuration persists across restarts. The Rust source has been reformatted with `cargo fmt` (no behavior change); `cargo clippy` passes with zero warnings; `cargo audit` reports no known vulnerabilities (four unmaintained-crate advisories inherited transitively from the Tauri stack are tracked in next-steps.md). Lockfiles (`package-lock.json`, `src-tauri/Cargo.lock`) are committed for reproducible builds. A first security review (2026-12-13) found no injection surfaces; findings and follow-ups are recorded in next-steps.md. Still untested: stop/restart edge cases, child-process cleanup under load, log persistence, packaging, and any OS other than macOS.
+- **Automatic** assigns a free port and exports it as `PORT`. For Vite on macOS, use `npm run dev -- --host 127.0.0.1 --port "$PORT" --strictPort`. For Python, use `python3 -m http.server "$PORT" --bind 127.0.0.1`. A bind race triggers up to three retries on new ports.
+- **Fixed port** checks for an existing listener and reports its owner when visible. Commands may use `PORT` or an equivalent explicit port. Existing registrations with a port use this policy.
+- **Process only** tracks a foreground process by PID. Existing registrations without a port use this mode. Select a port policy that supplies a verified URL before asking an agent to start the service.
+
+A service shows **Starting** until DevHub verifies that its process group owns a listening TCP socket and can accept a loopback connection. The dashboard then shows **Ready** and the URL. After 30 seconds without a managed listener, the attempt ends with a diagnostic in the dashboard and logs. Commands already running pick up edits on their next start. Active ports also shows listeners owned by other programs.
+
+The app keeps the five latest run logs per service in `logs/<service-id>/` alongside `services.json` in its OS app configuration directory. The dashboard and CLI show the latest run, including after reopening DevHub.
+
+## Connect local agents on macOS
+
+Run the installer from this checkout with Node.js on PATH.
+
+```sh
+./scripts/setup-agents.sh
+```
+
+It installs `~/.local/bin/devhubctl`, registers a user-level stdio MCP server for each installed client (Codex and Claude Code), and appends the DevHub rule to their global instructions. The installer uses the absolute binary path for MCP. Include `~/.local/bin` on your shell PATH for the CLI. Start a fresh agent session after setup. In a registered project you can ask **“Start the frontend.”**
+
+The rule instructs agents to use DevHub for long-running local development servers, use its returned URL, inspect its logs, and leave servers running until asked to stop them. Agent clients apply their own tool approvals. An interactive client may prompt on first use. An unattended client needs permission for the DevHub operations it will call.
+
+| MCP tool | CLI equivalent | Result |
+|---|---|---|
+| `list_services` | `devhubctl list [folder]` | Registry, state, PID and verified URL. Omit the folder to list all projects. |
+| `ensure_running` | `devhubctl ensure frontend [folder]` | Start or reuse the registered service and wait for readiness. The CLI defaults to the current folder. |
+| `stop_service` | `devhubctl stop <id>` | Stop one registered service. Repeating the call is safe. |
+| `get_logs` | `devhubctl logs <id> [lines]` | Latest output, up to 2,000 lines. Defaults to 100. |
+
+If the app is closed, the bridge returns `devhub_unavailable`. For `service_not_registered`, add the named service in that folder through the dashboard. Every MCP session forwards requests to the same user-private Unix socket. Server registration and command editing are dashboard actions.
+
+## Verification
+
+Build the Mac application before running the release test. It launches an isolated app instance, registers test services in a temporary directory, and exercises the normal MCP and CLI entry points.
+
+```sh
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+python3 scripts/test-bridge.py
+```
+
+For the live agent selection test, `python3 scripts/test-bridge.py --agents` also starts two fresh Codex sessions using your configured account. It grants those test sessions access to list and start services in the isolated instance. The macOS release test covers the packaged app. Other operating systems have not been release-tested. The agent bridge requires Unix local sockets.

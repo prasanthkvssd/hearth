@@ -1,7 +1,7 @@
 # DevHub — Next Steps
 
 **Date:** 2026-12-13
-**Status:** Prototype builds and runs successfully on macOS (verified 2026-12-12: 353 crates compiled clean, app launches, config persistence works).
+**Status:** The macOS app, local MCP bridge and CLI pass the automated release test. Two fresh Codex sessions independently started the same frontend. Native dashboard visual inspection is pending.
 **Guiding principle:** Keep it lightweight and personally trustworthy. A core small enough to read in one sitting beats a feature-rich app we can't audit. Every new feature is new audit surface — add deliberately.
 
 ---
@@ -22,7 +22,7 @@
 **Confirmed clean:**
 - `ports()` invokes `lsof`/`ss`/`netstat` with **static arguments only** — no user-controlled data, no injection surface.
 - `persist()` writes config tmp-then-rename in the same directory — atomic on one filesystem.
-- Double-start guard in `start()`; the whole function holds the data mutex, so concurrent starts serialize.
+- Concurrent starts publish one run under the registry lock and wait for the same readiness result.
 - Exit handler terminates every running service on quit.
 - Capability file restricts the opener plugin to `http://localhost:*` / `127.0.0.1:*`; CSP in `tauri.conf.json` unchanged; no fs plugin exposed.
 - Shell execution model (`$SHELL -lc <user command>`, full user privileges) is the app's documented core design — accepted risk, not a flaw.
@@ -33,39 +33,37 @@
 2. **`terminate()` sleeps while holding the global lock (MED).** ~~The SIGTERM → 2s-wait → SIGKILL loop holds the data mutex, so all UI polling stalls during a stop; quitting with N running services can take up to N × 2s.~~ **FIXED 2026-12-13:** `stop`/`remove` now take the `Running` entry out of the map in a short lock and terminate unlocked; `stop` re-inserts the dead entry afterwards (via the entry API) so logs stay readable without clobbering a newly started instance. The exit handler still holds the lock by design — nothing needs to stay responsive at shutdown, and blocking in-flight commands prevents an orphaned late start. Quit-time worst case (N × 2s for SIGTERM-ignoring processes) unchanged.
 3. **No `fsync` before rename in `persist()` (LOW).** A power loss mid-write could still leave a truncated file (the atomicity of rename covers crashes, not power loss).
 4. **Orphaned children on crash (LOW).** If the app crashes (vs. quits cleanly), managed processes keep running and nothing recovers them on next launch (localhost-style "found leftover processes" recovery would fix this).
-5. **Unbounded single-line memory in log capture (LOW).** The 2000-line cap doesn't bound line *length*; a process emitting one giant line can balloon memory.
+5. **Oversized log lines (fixed).** The reader consumes output in bounded 8 KiB chunks and retains the latest 2,000 entries.
 6. **Editing a service doesn't affect its running process (INFO, by design).** The old command keeps running until restart. Fine, but the UI doesn't say so.
 
-## Phase 1 — High-value features, zero new dependencies
+## Phase 1 — Port coordination and logs
 
-All implementable with the Rust standard library plus crates already in the tree (`serde_json`, `libc`). No new trust surface.
+- [x] **Port readiness.** Starting is visible until a listener owned by the managed process group accepts a loopback connection. Startup failures and timeouts are recorded.
+- [x] **Pass the assigned port as `PORT`.** Fixed and automatic policies share the same launch path.
+- [x] **Port conflicts.** A fixed-port conflict reports the current listener when visible. Automatic allocation coordinates pending starts and retries external bind races.
+- [x] **Persist logs.** Keep five run files per service in the app config directory and expose the latest run through the dashboard, CLI and MCP after relaunch.
+- [ ] **Optional service suggestions.** Suggest startup commands from project files when adding a service.
 
-- [ ] **Port readiness as the real "Running" signal.** Today a service shows Running as long as the process is alive — a server that crashed-on-boot but left the shell hanging still looks "Running". Fix: in `list`, attempt a TCP connect to `127.0.0.1:<port>`; only report running if it accepts. (`std::net::TcpStream::connect_timeout`.)
-- [ ] **Inject `$PORT` into the command.** When a service has a port configured, spawn with `PORT=<port>` in the environment, so startup commands can use `-p $PORT` / `--port $PORT` and stay consistent with the stored port. One line in `start`.
-- [ ] **Port conflict pre-check on start.** Before spawning, check whether the configured port is already listening (via the same `lsof` machinery already used in `ports`) and report who holds it (PID/process) instead of letting the spawned process die confusingly with EADDRINUSE. Read-only detection; no auto-killing.
-- [ ] **Persist logs to disk.** Today logs are in-memory only (~2000 lines) and die with the service/app. Append each run's output to `~/Library/Application Support/local.devhub/logs/<service-id>/<timestamp>.log`, keep the last N runs. Keeps the UI unchanged; adds survivability.
-- [ ] **(Optional) Language-based service suggestions.** When adding a service, scan the chosen folder and pre-fill the command: `package.json` scripts → `npm run dev`; FastAPI/Django/Flask + `.venv` → `uvicorn`/`manage.py runserver`; `docker-compose.yml` → `docker compose up`; `Cargo.toml` → `cargo run`. Suggestions only — user reviews before saving. Uses existing `serde_json`; pure file reads.
-
-## Phase 2 — Agent control: one dashboard, agents as clients (planned 2026-12-13)
+## Phase 2 — Agent control
 
 **Principle:** the DevHub desktop app stays in charge of every server; agents get (1) a tool to control it and (2) a standing instruction to use that tool. One dashboard, one arbiter of ports. An agent can finish its task and disconnect while its server stays visible in DevHub. Quitting DevHub still stops the servers it owns (confirmed intended behavior — see Non-goals).
 
-Context: Active ports already shows listeners started outside DevHub; the missing piece is that `start` doesn't consult that information. This phase closes that gap. Foundation: Phase 1's port readiness, `$PORT` injection, and conflict pre-check are prerequisites for everything below.
+Existing services with a saved port use the fixed policy. Existing portless commands retain process-only tracking until a port policy is selected.
 
 ### 2.1 Make starting a server reliable — `ensure_running`
 
-- [ ] **One operation, idempotent.** Caller identifies the project folder + service (e.g. `web`, `api`). If that service is already running in that folder, return its URL. Two agents requesting simultaneously must converge on the same instance.
-- [ ] **Folder-scoped identity.** Including the folder in the lookup lets two git worktrees run separate copies of the same service.
-- [ ] **Per-service port policy — fixed or automatic.**
+- [x] **One operation, idempotent.** Caller identifies the project folder + service (e.g. `web`, `api`). If that service is already running in that folder, return its URL. Two agents requesting simultaneously must converge on the same instance.
+- [x] **Folder-scoped identity.** Including the folder in the lookup lets two git worktrees run separate copies of the same service.
+- [x] **Per-service port policy — fixed or automatic.**
   - *Fixed:* on conflict, report and identify the current listener (PID/process) when possible.
   - *Automatic:* coordinate assignments across pending starts, pass the selected port to the launch command, and retry if an external process wins the race.
-- [ ] **Ready = listening.** Return the URL only once the managed server accepts connections on that port.
-- [ ] **States everywhere.** `Starting` / `Ready` / startup failure — shown in both the dashboard and the tool response.
+- [x] **Ready = listening.** Return the URL only once the managed server accepts connections on that port.
+- [x] **States everywhere.** `Starting` / `Ready` / startup failure — shown in both the dashboard and the tool response.
 
 ### 2.2 A small MCP bridge: `devhubctl`
 
-- [ ] **`devhubctl` executable** with two faces: `devhubctl mcp` (stdio MCP server, one per agent) and ordinary CLI commands for agents that only have shell access.
-- [ ] **Transport:** user-private local socket (macOS) to the running desktop app. The app owns the processes and logs, so every agent sees the same state; agents never spawn servers themselves. Keep the socket user-private (per-user dir, restrictive permissions) — this is the one new attack surface; scope it deliberately.
+- [x] **`devhubctl` executable** with two faces: `devhubctl mcp` (stdio MCP server, one per agent) and ordinary CLI commands for agents that only have shell access.
+- [x] **Transport:** user-private local socket (macOS) to the running desktop app. The app owns the processes and logs, so every agent sees the same state; agents never spawn servers themselves. Keep the socket user-private (per-user dir, restrictive permissions) — this is the one new attack surface; scope it deliberately.
 
 First release — four tools:
 
@@ -85,23 +83,27 @@ For the first release, use the service definitions DevHub already saves; the MCP
 
 ### 2.3 Teach agents once, across projects
 
-- [ ] With `devhubctl` on `PATH`, one-time MCP registration per client; the standing rule goes in the client's global instructions:
+- [x] With `devhubctl` on `PATH`, one-time MCP registration per client; the standing rule goes in the client's global instructions:
 
 | Client | One-time MCP registration | Where the standing rule goes |
 |---|---|---|
 | Codex | `codex mcp add devhub -- devhubctl mcp` | `~/.codex/AGENTS.md` |
 | Claude Code | `claude mcp add --scope user --transport stdio devhub -- devhubctl mcp` | `~/.claude/CLAUDE.md` |
 
-- [ ] Standing rule (same text in both):
+- [x] Standing rule (same text in both):
 
 > Use DevHub for every long-running local development server. Call `ensure_running` for the current project and service, and use the URL it returns. Use DevHub to inspect logs and stop services. If MCP is unavailable, use `devhubctl`. If DevHub is closed or the service is unregistered, report what is needed before starting the server. Leave the server running at the end of the task unless asked to stop it.
 
-### 2.4 Release test: two agents, one real project
+### 2.4 Release test on macOS
 
-- [ ] Two fresh agent sessions told only "start the frontend" (no mention of DevHub): both independently use the tool, return the same working URL, and the dashboard shows one row.
-- [ ] Close one agent; stop the server from the other; verify the dashboard reflects both events correctly.
-- [ ] Repeat with an occupied port (fixed and automatic policy) and with a second worktree.
-- [ ] Quit DevHub: its managed servers exit while the external listener stays up.
+- [x] Two fresh Codex CLI sessions given only “Start the frontend” called the installed DevHub MCP bridge and returned one verified URL for this repository’s Vite frontend. Each noninteractive test session received per-tool approval for listing and starting services on its isolated socket.
+- [x] Two independent stdio clients making concurrent starts received one service ID, PID and URL. Disconnecting one left it running. The other stopped it twice successfully. The registry used by the dashboard reflected both states.
+- [x] An occupied fixed port reported the external PID. An external listener taking an automatically allocated port during launch triggered a successful retry.
+- [x] Two registered Git worktrees with the same service name ran on independent ports.
+- [x] Quitting the packaged app stopped its managed servers and left the external listener reachable. Reopening the app recovered the latest startup logs.
+- [ ] Inspect the native dashboard row through the ready → stopped transition. The macOS environment did not grant Computer Use access for a visual check.
+
+Reproduce with `python3 scripts/test-bridge.py` after building the Mac app. Add `--agents` for the two live Codex sessions. Setup for Codex and Claude Code is in the [README](README.md).
 
 ## Phase 3 — Other optional, medium-effort items
 
@@ -126,10 +128,6 @@ Each grows the audit surface; only if genuinely needed.
 - **Feature-parity with anything.** DevHub's value is that it's ours, small, and readable.
 - **Window close ≠ quit (menu bar / tray mode).** Decided 2026-12-13: quit-stops-all is the intended design, not a limitation — the window is the app, and closing it deliberately ends everything DevHub owns. localhost app's background-core + menu-bar architecture deliberately not adopted.
 
-## Suggested order
+## Remaining work
 
-1. ~~Phase 0~~ — done 2026-12-13.
-2. Phase 1 core: port readiness + `$PORT` + conflict pre-check (one coherent change to `start`/`list`) — the foundation of `ensure_running`.
-3. Disk logs.
-4. Phase 2 in order: 2.1 (`ensure_running`) → 2.2 (`devhubctl` MCP bridge) → 2.3 (standing rule) → 2.4 (two-agent release test).
-5. Phase 3 only as needed.
+Complete the native dashboard visual check. The optional project suggestions and Phase 3 features can be scheduled separately.
