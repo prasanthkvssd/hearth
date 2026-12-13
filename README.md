@@ -2,6 +2,10 @@
 
 DevHub is a Tauri desktop app that runs local development servers. The dashboard, CLI and MCP clients use the same service registry. Closing an agent leaves its servers visible in the dashboard. Quitting DevHub stops its managed process groups.
 
+## Scope
+
+DevHub is deliberately small so that you can read every line before trusting it with your shell. The Rust core adds no dependencies beyond Tauri and serde, and the MCP bridge is plain Node with no packages. The window is the app: quitting stops every process it owns, with no menu bar or background daemon. It is macOS-first; Linux and Windows code paths exist but are untested. There is no feature roadmap, and source is the only distribution: build it yourself, no published binaries. For a larger tool with auto-detection, environment profiles and remote machines, [localhost](https://github.com/marcellosso/localhost) is a good choice.
+
 ## Build and open the app
 
 Install Node.js 20+, Rust stable and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS. On macOS, build the application from this checkout.
