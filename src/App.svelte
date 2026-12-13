@@ -3,7 +3,7 @@ import {onMount} from 'svelte'; import {invoke} from '@tauri-apps/api/core'; imp
 let rows=$state([]), tab=$state('Services'), editing=$state(null), selected=$state(null), output=$state(''), error=$state(''), busy=$state(false), search=$state('');
 let groups=$derived([...new Set(rows.map(r=>r.service.group||'Ungrouped'))]); let running=$derived(rows.filter(r=>r.running).length);
 async function refresh(){try{rows=await invoke('list');if(tab==='Active ports')output=await invoke('ports');else if(selected)output=(await invoke('logs',{id:selected})).join('\n');}catch(e){error=String(e)}}
-onMount(()=>{refresh();const t=setInterval(refresh,1500);return()=>clearInterval(t)});
+onMount(()=>{invoke('startup_warning').then(w=>{if(w)error=w}).catch(()=>{});refresh();const t=setInterval(refresh,1500);return()=>clearInterval(t)});
 async function action(fn){if(busy)return;busy=true;error='';try{await fn();await refresh()}catch(e){error=String(e)}finally{busy=false}}
 function add(){editing={id:crypto.randomUUID(),name:'',folder:'',command:'',port:null,group:'Experiments'}}
 async function browse(){try{const p=await open({directory:true,multiple:false});if(p&&editing)editing.folder=p}catch(e){error=String(e)}}

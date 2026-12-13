@@ -29,7 +29,7 @@
 
 **Issues found (fix candidates, in priority order):**
 
-1. **Corrupted config bricks startup (HIGH).** `setup()` does `serde_json::from_slice(...)?` on `services.json`; any parse failure aborts app launch entirely. One bad write and the app won't open until the user manually deletes the file. Fix: on parse failure, rename the bad file to `services.json.unreadable`, start with an empty list, and surface a warning.
+1. **Corrupted config bricks startup (HIGH).** ~~`setup()` does `serde_json::from_slice(...)?` on `services.json`; any parse failure aborts app launch entirely.~~ **FIXED 2026-12-13:** invalid JSON is now quarantined to a timestamped `services.json.unreadable-<unixtime>` backup (previous backups are never overwritten), the app starts with an empty list, and a `startup_warning` command surfaces a dismissible banner in the UI. Verified live: corrupt config → app restarts cleanly with banner; restored config → loads normally.
 2. **`terminate()` sleeps while holding the global lock (MED).** The SIGTERM → 2s-wait → SIGKILL loop holds the data mutex, so all UI polling stalls during a stop; quitting with N running services can take up to N × 2s. Fix: terminate outside the lock (take the `Running` out of the map first).
 3. **No `fsync` before rename in `persist()` (LOW).** A power loss mid-write could still leave a truncated file (the atomicity of rename covers crashes, not power loss).
 4. **Orphaned children on crash (LOW).** If the app crashes (vs. quits cleanly), managed processes keep running and nothing recovers them on next launch (localhost-style "found leftover processes" recovery would fix this).

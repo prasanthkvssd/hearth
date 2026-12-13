@@ -29,6 +29,7 @@ struct Data {
 struct Store {
     data: Mutex<Data>,
     path: PathBuf,
+    startup_warning: Option<String>,
 }
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
@@ -221,6 +222,10 @@ fn logs(state: State<Store>, id: String) -> Result<Vec<String>> {
     }
 }
 #[tauri::command]
+fn startup_warning(state: State<Store>) -> Result<Option<String>> {
+    Ok(state.startup_warning.clone())
+}
+#[tauri::command]
 fn ports() -> Result<String> {
     #[cfg(target_os = "macos")]
     let output = Command::new("/usr/sbin/lsof")
@@ -253,8 +258,33 @@ fn main() {
             let dir = app.path().app_config_dir()?;
             std::fs::create_dir_all(&dir)?;
             let path = dir.join("services.json");
-            let services = if path.exists() {
-                serde_json::from_slice(&std::fs::read(&path)?)?
+            let mut startup_warning = None;
+            let services: Vec<Service> = if path.exists() {
+                let bytes = std::fs::read(&path)?;
+                match serde_json::from_slice(&bytes) {
+                    Ok(services) => services,
+                    Err(e) => {
+                        // A corrupt config must not brick the app: quarantine it,
+                        // start with an empty list and tell the user what happened.
+                        let stamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or_default();
+                        let backup = dir.join(format!("services.json.unreadable-{stamp}"));
+                        let moved = match std::fs::rename(&path, &backup) {
+                            Ok(()) => format!("moved to {}", backup.display()),
+                            Err(rename_err) => format!(
+                                "could not be moved ({rename_err}); it will be overwritten on the next save"
+                            ),
+                        };
+                        startup_warning = Some(format!(
+                            "Saved services could not be read ({e}). The file was {moved}. \
+                             Starting with an empty list; restore the backup file manually \
+                             if you need the old entries."
+                        ));
+                        vec![]
+                    }
+                }
             } else {
                 vec![]
             };
@@ -264,11 +294,19 @@ fn main() {
                     services,
                     running: HashMap::new(),
                 }),
+                startup_warning,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            list, save, start, stop, remove, logs, ports
+            list,
+            save,
+            start,
+            stop,
+            remove,
+            logs,
+            ports,
+            startup_warning
         ])
         .build(tauri::generate_context!())
         .expect("DevHub startup failed")
