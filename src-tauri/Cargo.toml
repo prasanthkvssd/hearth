@@ -3,7 +3,7 @@ name = "hearth"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Run local dev servers from one desktop app and let coding agents start them over MCP."
+description = "A minimal control panel for local dev servers, with a unified interface for developers and AI agents over MCP."
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 [dependencies]
