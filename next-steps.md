@@ -46,14 +46,69 @@ All implementable with the Rust standard library plus crates already in the tree
 - [ ] **Persist logs to disk.** Today logs are in-memory only (~2000 lines) and die with the service/app. Append each run's output to `~/Library/Application Support/local.devhub/logs/<service-id>/<timestamp>.log`, keep the last N runs. Keeps the UI unchanged; adds survivability.
 - [ ] **(Optional) Language-based service suggestions.** When adding a service, scan the chosen folder and pre-fill the command: `package.json` scripts → `npm run dev`; FastAPI/Django/Flask + `.venv` → `uvicorn`/`manage.py runserver`; `docker-compose.yml` → `docker compose up`; `Cargo.toml` → `cargo run`. Suggestions only — user reviews before saving. Uses existing `serde_json`; pure file reads.
 
-## Phase 2 — Optional, medium effort (only if Phase 1 proves out)
+## Phase 2 — Agent control: one dashboard, agents as clients (planned 2026-12-13)
 
-Each of these grows the audit surface; skip unless genuinely needed.
+**Principle:** the DevHub desktop app stays in charge of every server; agents get (1) a tool to control it and (2) a standing instruction to use that tool. One dashboard, one arbiter of ports. An agent can finish its task and disconnect while its server stays visible in DevHub. Quitting DevHub still stops the servers it owns (confirmed intended behavior — see Non-goals).
+
+Context: Active ports already shows listeners started outside DevHub; the missing piece is that `start` doesn't consult that information. This phase closes that gap. Foundation: Phase 1's port readiness, `$PORT` injection, and conflict pre-check are prerequisites for everything below.
+
+### 2.1 Make starting a server reliable — `ensure_running`
+
+- [ ] **One operation, idempotent.** Caller identifies the project folder + service (e.g. `web`, `api`). If that service is already running in that folder, return its URL. Two agents requesting simultaneously must converge on the same instance.
+- [ ] **Folder-scoped identity.** Including the folder in the lookup lets two git worktrees run separate copies of the same service.
+- [ ] **Per-service port policy — fixed or automatic.**
+  - *Fixed:* on conflict, report and identify the current listener (PID/process) when possible.
+  - *Automatic:* coordinate assignments across pending starts, pass the selected port to the launch command, and retry if an external process wins the race.
+- [ ] **Ready = listening.** Return the URL only once the managed server accepts connections on that port.
+- [ ] **States everywhere.** `Starting` / `Ready` / startup failure — shown in both the dashboard and the tool response.
+
+### 2.2 A small MCP bridge: `devhubctl`
+
+- [ ] **`devhubctl` executable** with two faces: `devhubctl mcp` (stdio MCP server, one per agent) and ordinary CLI commands for agents that only have shell access.
+- [ ] **Transport:** user-private local socket (macOS) to the running desktop app. The app owns the processes and logs, so every agent sees the same state; agents never spawn servers themselves. Keep the socket user-private (per-user dir, restrictive permissions) — this is the one new attack surface; scope it deliberately.
+
+First release — four tools:
+
+| Tool | What the agent gets |
+|---|---|
+| `list_services` | Project folder, service ID, state, and actual URL. Can filter to the current project or show everything. |
+| `ensure_running` | Starts or reuses the requested service and returns its ID, state, and verified URL when ready. |
+| `stop_service` | Stops one managed service by ID. Repeating the call is safe. |
+| `get_logs` | Recent output for one service, including startup failures. |
+
+Error semantics — no silent unmanaged servers:
+
+- Project/service not registered → `service_not_registered` with the folder and instructions for adding it once in the UI.
+- DevHub not running → `devhub_unavailable` with the instruction to open it.
+
+For the first release, use the service definitions DevHub already saves; the MCP layer never creates services on its own.
+
+### 2.3 Teach agents once, across projects
+
+- [ ] With `devhubctl` on `PATH`, one-time MCP registration per client; the standing rule goes in the client's global instructions:
+
+| Client | One-time MCP registration | Where the standing rule goes |
+|---|---|---|
+| Codex | `codex mcp add devhub -- devhubctl mcp` | `~/.codex/AGENTS.md` |
+| Claude Code | `claude mcp add --scope user --transport stdio devhub -- devhubctl mcp` | `~/.claude/CLAUDE.md` |
+
+- [ ] Standing rule (same text in both):
+
+> Use DevHub for every long-running local development server. Call `ensure_running` for the current project and service, and use the URL it returns. Use DevHub to inspect logs and stop services. If MCP is unavailable, use `devhubctl`. If DevHub is closed or the service is unregistered, report what is needed before starting the server. Leave the server running at the end of the task unless asked to stop it.
+
+### 2.4 Release test: two agents, one real project
+
+- [ ] Two fresh agent sessions told only "start the frontend" (no mention of DevHub): both independently use the tool, return the same working URL, and the dashboard shows one row.
+- [ ] Close one agent; stop the server from the other; verify the dashboard reflects both events correctly.
+- [ ] Repeat with an occupied port (fixed and automatic policy) and with a second worktree.
+- [ ] Quit DevHub: its managed servers exit while the external listener stays up.
+
+## Phase 3 — Other optional, medium-effort items
+
+Each grows the audit surface; only if genuinely needed.
 
 - [ ] **Service dependencies** (`depends_on`): start in order, wait for dependency port-readiness before starting dependents. Builds directly on Phase 1 readiness check.
 - [ ] **Secrets in Keychain** for env vars (via a keyring plugin — note: this *does* add a dependency).
-- [ ] **MCP server** for AI agents (Claude/Cursor): stdio JSON-RPC wrapper around the existing commands (`list`, `start`, `stop`, `logs`). Attractive, but new attack surface — only if agent-driven development becomes a real workflow.
-- [ ] **Window close ≠ quit** (menu bar companion). Hard with Tauri's webview architecture on macOS; deprioritize. Current behavior (quit = stop all) is acceptable and even desirable for this use case.
 
 ## Maintenance policy (ongoing)
 
@@ -69,10 +124,12 @@ Each of these grows the audit surface; skip unless genuinely needed.
 - **pm2 / process-compose parity** — production-oriented, terminal-first; different trust and usage model.
 - **Apple notarization** — requires a $99/yr Developer account. For personal builds, accept the right-click → Open dance on reinstalls.
 - **Feature-parity with anything.** DevHub's value is that it's ours, small, and readable.
+- **Window close ≠ quit (menu bar / tray mode).** Decided 2026-12-13: quit-stops-all is the intended design, not a limitation — the window is the app, and closing it deliberately ends everything DevHub owns. localhost app's background-core + menu-bar architecture deliberately not adopted.
 
 ## Suggested order
 
-1. Phase 0 in full (one session).
-2. Port readiness + `$PORT` + conflict pre-check (they're one coherent change to `start`/`list`).
+1. ~~Phase 0~~ — done 2026-12-13.
+2. Phase 1 core: port readiness + `$PORT` + conflict pre-check (one coherent change to `start`/`list`) — the foundation of `ensure_running`.
 3. Disk logs.
-4. Everything else only as needed.
+4. Phase 2 in order: 2.1 (`ensure_running`) → 2.2 (`devhubctl` MCP bridge) → 2.3 (standing rule) → 2.4 (two-agent release test).
+5. Phase 3 only as needed.
