@@ -127,7 +127,12 @@ async function main([command, ...args]) {
   else throw fault('invalid_arguments', usage);
   console.log(JSON.stringify(value, null, 2));
 }
-main(process.argv.slice(2)).catch(error => {
-  console.error(JSON.stringify({error: {code: error.code || 'devhub_error', message: error.message}}));
-  process.exitCode = 1;
-});
+// Vite reads the same catalog when building the desktop MCP tab.
+module.exports = {tools};
+
+if (require.main === module) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(JSON.stringify({error: {code: error.code || 'devhub_error', message: error.message}}));
+    process.exitCode = 1;
+  });
+}

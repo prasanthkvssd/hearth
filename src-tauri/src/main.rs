@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod bridge;
 #[cfg(unix)]
 mod ipc;
 mod listeners;
 mod manager;
 mod run_logs;
 
+use bridge::{Bridge, BridgeStatus};
 use manager::{Manager, Result, Service, Status};
 use std::{process::Command, sync::Arc};
 use tauri::{Manager as _, State};
@@ -46,6 +48,23 @@ fn startup_warning(state: Store<'_>) -> Option<String> {
 }
 
 #[tauri::command]
+fn mcp_status(app: tauri::AppHandle, state: State<'_, Arc<Bridge>>) -> BridgeStatus {
+    #[cfg(unix)]
+    let available = app.state::<ipc::Endpoint>().reachable();
+    #[cfg(not(unix))]
+    let available = {
+        let _ = app;
+        false
+    };
+    state.status(available)
+}
+
+#[tauri::command]
+fn set_mcp_enabled(state: State<'_, Arc<Bridge>>, enabled: bool) -> Result<()> {
+    state.set_enabled(enabled)
+}
+
+#[tauri::command]
 fn ports() -> std::result::Result<String, String> {
     #[cfg(target_os = "macos")]
     let output = Command::new("/usr/sbin/lsof")
@@ -79,8 +98,14 @@ fn main() {
                 .map(std::path::PathBuf::from)
                 .unwrap_or(app.path().app_config_dir()?);
             let manager = Manager::open(&dir)?;
+            let bridge = Arc::new(Bridge::load(&dir)?);
             #[cfg(unix)]
-            app.manage(ipc::listen(&ipc::directory(), manager.clone())?);
+            app.manage(ipc::listen(
+                &ipc::directory(),
+                manager.clone(),
+                bridge.clone(),
+            )?);
+            app.manage(bridge);
             app.manage(manager);
             Ok(())
         })
@@ -92,7 +117,9 @@ fn main() {
             remove,
             logs,
             ports,
-            startup_warning
+            startup_warning,
+            mcp_status,
+            set_mcp_enabled
         ])
         .build(tauri::generate_context!())
         .expect("DevHub startup failed")

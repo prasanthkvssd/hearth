@@ -9,19 +9,27 @@ pub struct Listener {
     pub pid: u32,
     pub command: String,
     pub address: String,
+    pub port: u16,
     pub group: Option<u32>,
 }
 
 #[cfg(target_os = "macos")]
 pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
+    lsof(&[&format!("-iTCP:{port}")])
+}
+
+/// Every TCP port that the process group led by `leader` listens on.
+#[cfg(target_os = "macos")]
+fn group_listeners(leader: u32) -> io::Result<Vec<Listener>> {
+    lsof(&["-g", &leader.to_string(), "-iTCP"])
+}
+
+#[cfg(target_os = "macos")]
+fn lsof(filter: &[&str]) -> io::Result<Vec<Listener>> {
     let out = Command::new("/usr/sbin/lsof")
-        .args([
-            "-nP",
-            "-a",
-            &format!("-iTCP:{port}"),
-            "-sTCP:LISTEN",
-            "-Fpcgnt",
-        ])
+        .args(["-nP", "-a"])
+        .args(filter)
+        .args(["-sTCP:LISTEN", "-Fpcgnt"])
         .output()?;
     if !out.status.success() && !(out.status.code() == Some(1) && out.stderr.is_empty()) {
         return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
@@ -41,13 +49,16 @@ pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
         } else if let Some(value) = line.strip_prefix('t') {
             ipv6 = value == "IPv6";
         } else if let Some(value) = line.strip_prefix('n') {
-            let host = value.rsplit_once(':').map_or(value, |(host, _)| host);
+            let Some((host, port)) = value.rsplit_once(':') else {
+                continue;
+            };
             let host = if host == "*" && ipv6 { "[::]" } else { host };
             result.push(Listener {
                 pid,
                 group,
                 command: command.into(),
                 address: host.into(),
+                port: port.parse().unwrap_or(0),
             });
         }
     }
@@ -56,8 +67,22 @@ pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
 
 #[cfg(target_os = "linux")]
 pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
+    ss(&[&format!("sport = :{port}")])
+}
+
+#[cfg(target_os = "linux")]
+fn group_listeners(leader: u32) -> io::Result<Vec<Listener>> {
+    Ok(ss(&[])?
+        .into_iter()
+        .filter(|l| l.group == Some(leader))
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+fn ss(filter: &[&str]) -> io::Result<Vec<Listener>> {
     let out = Command::new("ss")
-        .args(["-H", "-ltnp", &format!("sport = :{port}")])
+        .args(["-H", "-ltnp"])
+        .args(filter)
         .output()?;
     if !out.status.success() {
         return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
@@ -65,7 +90,7 @@ pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
-            let addr = line.split_whitespace().nth(3)?.rsplit_once(':')?.0;
+            let (addr, port) = line.split_whitespace().nth(3)?.rsplit_once(':')?;
             let pid = line
                 .split("pid=")
                 .nth(1)
@@ -81,6 +106,7 @@ pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
                 group,
                 command: line.split('"').nth(1).unwrap_or("unknown process").into(),
                 address: addr.into(),
+                port: port.parse().ok()?,
             })
         })
         .collect())
@@ -105,14 +131,22 @@ pub fn listeners(port: u16) -> io::Result<Vec<Listener>> {
             if value.parse::<u16>().ok()? != port {
                 return None;
             }
+            let port: u16 = value.parse().ok()?;
             Some(Listener {
                 pid: fields[4].parse().ok()?,
                 group: None,
                 command: "process".into(),
                 address: host.into(),
+                port,
             })
         })
         .collect())
+}
+
+/// Windows has no cheap process-group lookup, so a server is only seen on its assigned port.
+#[cfg(windows)]
+fn group_listeners(_leader: u32) -> io::Result<Vec<Listener>> {
+    Ok(vec![])
 }
 
 impl Listener {
@@ -145,22 +179,40 @@ pub enum Probe {
     Foreign(String),
 }
 
+/// The loopback URL of a listener that accepts connections, if any.
+fn reachable(entry: &Listener) -> Option<String> {
+    let addr: SocketAddr = match entry.address.as_str() {
+        "*" | "0.0.0.0" | "127.0.0.1" => (Ipv4Addr::LOCALHOST, entry.port).into(),
+        "[::]" | "[::1]" => (Ipv6Addr::LOCALHOST, entry.port).into(),
+        _ => return None,
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+        .ok()
+        .map(|_| format!("http://{addr}"))
+}
+
 pub fn probe(port: u16, leader: u32) -> io::Result<Probe> {
     let entries = listeners(port)?;
     if let Some(other) = entries.iter().find(|l| !l.owned(leader)) {
         return Ok(Probe::Foreign(other.describe()));
     }
-    for entry in entries {
-        let addr: SocketAddr = match entry.address.as_str() {
-            "*" | "0.0.0.0" | "127.0.0.1" => (Ipv4Addr::LOCALHOST, port).into(),
-            "[::]" | "[::1]" => (Ipv6Addr::LOCALHOST, port).into(),
-            _ => continue,
-        };
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
-            return Ok(Probe::Owned(format!("http://{addr}")));
-        }
-    }
-    Ok(Probe::Pending)
+    Ok(entries
+        .iter()
+        .find_map(reachable)
+        .map_or(Probe::Pending, Probe::Owned))
+}
+
+/// A port other than `port` on which this server accepts connections, with its URL.
+/// The lowest port wins, so a web server beats a debugger such as Node's 9229.
+pub fn elsewhere(port: u16, leader: u32) -> io::Result<Option<(u16, String)>> {
+    let mut entries: Vec<_> = group_listeners(leader)?
+        .into_iter()
+        .filter(|l| l.port != port && l.port != 0)
+        .collect();
+    entries.sort_by_key(|l| l.port);
+    Ok(entries
+        .iter()
+        .find_map(|l| reachable(l).map(|url| (l.port, url))))
 }
 
 pub fn select_port(preferred: Option<u16>, reserved: &[u16]) -> Result<u16, String> {

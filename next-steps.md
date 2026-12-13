@@ -1,7 +1,7 @@
 # DevHub — Next Steps
 
 **Date:** 2026-12-13
-**Status:** The macOS app, local MCP bridge and CLI pass the automated release test. Two fresh Codex sessions independently started the same frontend. Native dashboard visual inspection is pending.
+**Status:** The macOS app, local MCP bridge, CLI and the dashboard's Agent access switch pass the automated release test. Two fresh Codex sessions independently started the same frontend. Native dashboard visual inspection is pending, including the new MCP tab.
 **Guiding principle:** Keep it lightweight and personally trustworthy. A core small enough to read in one sitting beats a feature-rich app we can't audit. Every new feature is new audit surface — add deliberately.
 
 ---
@@ -34,7 +34,7 @@
 3. **No `fsync` before rename in `persist()` (LOW).** A power loss mid-write could still leave a truncated file (the atomicity of rename covers crashes, not power loss).
 4. **Orphaned children on crash (LOW).** If the app crashes (vs. quits cleanly), managed processes keep running and nothing recovers them on next launch (localhost-style "found leftover processes" recovery would fix this).
 5. **Oversized log lines (fixed).** The reader consumes output in bounded 8 KiB chunks and retains the latest 2,000 entries.
-6. **Editing a service doesn't affect its running process (INFO, by design).** The old command keeps running until restart. Fine, but the UI doesn't say so.
+6. **Editing a service doesn't affect its running process (INFO, by design).** The old command keeps running until restart. **ADDRESSED 2026-12-13:** the edit form now says so when the server is running.
 
 ## Phase 1 — Port coordination and logs
 
@@ -90,9 +90,9 @@ For the first release, use the service definitions DevHub already saves; the MCP
 | Codex | `codex mcp add devhub -- devhubctl mcp` | `~/.codex/AGENTS.md` |
 | Claude Code | `claude mcp add --scope user --transport stdio devhub -- devhubctl mcp` | `~/.claude/CLAUDE.md` |
 
-- [x] Standing rule (same text in both):
+- [x] Standing rule (same text in both; `scripts/setup-agents.sh` holds the source and re-running it replaces the installed copy):
 
-> Use DevHub for every long-running local development server. Call `ensure_running` for the current project and service, and use the URL it returns. Use DevHub to inspect logs and stop services. If MCP is unavailable, use `devhubctl`. If DevHub is closed or the service is unregistered, report what is needed before starting the server. Leave the server running at the end of the task unless asked to stop it.
+> Use DevHub for every long-running local development server. Call `ensure_running` for the current project and service, and use the URL it returns. Use DevHub to inspect logs and stop services. If MCP is unavailable, use `devhubctl`. If DevHub is closed or unreachable, or the service is unregistered, tell the user what is missing and ask before starting the server another way. If they agree, start it in the background and report its URL and how to stop it. If DevHub reports that agent access is off (`mcp_disabled`), do not retry through `devhubctl`; tell the user and ask whether they will turn it on or want the server started another way. When the project is DevHub itself, run its dev app directly without asking, because DevHub cannot manage its own development build. Leave the server running at the end of the task unless asked to stop it.
 
 ### 2.4 Release test on macOS
 
@@ -104,6 +104,21 @@ For the first release, use the service definitions DevHub already saves; the MCP
 - [ ] Inspect the native dashboard row through the ready → stopped transition. The macOS environment did not grant Computer Use access for a visual check.
 
 Reproduce with `python3 scripts/test-bridge.py` after building the Mac app. Add `--agents` for the two live Codex sessions. Setup for Codex and Claude Code is in the [README](README.md).
+
+### 2.5 MCP tab in the dashboard
+
+- [x] **MCP sidebar tab** showing whether the local bridge accepts requests, calls in progress, the last tool called and the four tools. The tool list is read from `devhubctl`'s catalog at build time, so the tab and the MCP server cannot drift.
+- [x] **Agent access switch.** Off blocks every new MCP and CLI tool call with `mcp_disabled`; calls already in progress finish, and the dashboard keeps managing servers. The setting persists as `agent-access.disabled` in the config directory; a missing file means on, so existing installs keep access.
+- [x] A failed preference write leaves the switch and request admission in agreement (Rust unit test in `ipc.rs`).
+- [x] Release test: launching with access off refuses all four tools over MCP and the CLI while `tools/list` still works, starts nothing, and keeps the setting; removing the marker restores access.
+- [ ] Inspect the MCP tab in the native app: the switch, status labels, and the narrow-window layout.
+
+### 2.6 Port policy follows intent
+
+- [x] **Automatic without `$PORT` behaves like a terminal.** DevHub sets no `PORT`, waits for the server's process group to open a port, gives it 1 second to open the rest, and takes the lowest. `$PORT` in the command opts in to a DevHub-assigned port. Windows always assigns.
+- [x] **An assigned port is still a suggestion.** If the server's own process group listens on another port instead (plain `vite dev` moving from a busy 5173 to 5174), DevHub uses that port after a 2-second grace period, or at once if a foreign process holds the suggested port, and logs the switch. Lowest port wins, so a web server beats a debugger port.
+- [x] **Fixed must match.** A server listening elsewhere fails within seconds with `wrong_port`, naming both ports and the fix, instead of a 30-second `startup_timeout`.
+- [x] Covered by Rust tests in `manager.rs` and the release test (`drift` service). Process-group port lookup uses `lsof -g` on macOS and `ss` on Linux; Windows keeps the assigned-port-only check.
 
 ## Phase 3 — Other optional, medium-effort items
 

@@ -63,6 +63,22 @@ impl Service {
             Policy::Process
         })
     }
+    /// Automatic without `$PORT` in the command: the server picks its own port, as it
+    /// would in a terminal, and DevHub follows it. Windows cannot see a server's ports,
+    /// so there DevHub always assigns one.
+    fn follows_server(&self) -> bool {
+        cfg!(unix) && self.policy() == Policy::Automatic && !uses_port(&self.command)
+    }
+}
+
+/// Whether a command passes DevHub's port on, as `$PORT`, `${PORT}` or `${PORT:-…}`.
+fn uses_port(command: &str) -> bool {
+    let bare = command.match_indices("$PORT").any(|(i, m)| {
+        !command[i + m.len()..].starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric())
+    });
+    bare || ["${PORT}", "${PORT:", "${PORT-"]
+        .iter()
+        .any(|form| command.contains(form))
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -430,7 +446,12 @@ impl Manager {
             if run.status.lock().unwrap().state == Phase::Stopping {
                 return Ok(());
             }
-            let port = self.assign(service, run, &used)?;
+            let follow = service.follows_server();
+            let port = if follow {
+                None
+            } else {
+                self.assign(service, run, &used)?
+            };
             let mut child =
                 spawn(service, port).map_err(|e| Failure::new("startup_failed", e.to_string()))?;
             let leader = child.id();
@@ -442,11 +463,11 @@ impl Manager {
             }
             run.update(|s| {
                 s.pid = Some(leader);
-                if port.is_none() && s.state != Phase::Stopping {
+                if port.is_none() && !follow && s.state != Phase::Stopping {
                     s.state = Phase::Running;
                 }
             });
-            let outcome = monitor(&mut child, port, run);
+            let outcome = monitor(&mut child, port, service.policy(), follow, run);
             run.update(|s| {
                 if s.state != Phase::Stopping {
                     s.state = Phase::Starting;
@@ -550,9 +571,44 @@ fn spawn(s: &Service, port: Option<u16>) -> std::io::Result<Child> {
         .spawn()
 }
 
-fn monitor(child: &mut Child, port: Option<u16>, run: &Run) -> Result<()> {
+/// How long a server may listen only on an unexpected port before DevHub acts on it.
+/// Some servers open a debugger or helper port before their main one.
+const STRAY_GRACE: Duration = Duration::from_secs(2);
+/// How long a server that picks its own port gets to open all its ports before
+/// DevHub takes the lowest one.
+const FOLLOW_SETTLE: Duration = Duration::from_secs(1);
+
+fn adopt(run: &Run, actual: u16, url: String, note: String) {
+    run_logs::append(&run.logs, note);
+    run.update(|s| {
+        if s.state != Phase::Stopping {
+            s.state = Phase::Ready;
+            s.probe_number += 1;
+            s.port = Some(actual);
+            s.url = Some(url);
+        }
+    });
+}
+
+fn no_listener() -> Failure {
+    Failure::new("startup_timeout", "No listener from this server after 30 seconds. Check that the startup command starts a server, and inspect get_logs.")
+}
+
+/// Watches one launch. `port` is the port DevHub assigned, if any. With `follow`,
+/// DevHub assigned none and waits for the server to open its own.
+fn monitor(
+    child: &mut Child,
+    port: Option<u16>,
+    policy: Policy,
+    follow: bool,
+    run: &Run,
+) -> Result<()> {
     let mut deadline = Instant::now() + Duration::from_secs(30);
     let mut was_ready = false;
+    // Automatic follows the server to the port it chose; Fixed must use its port.
+    let mut current = port;
+    let mut stray_since: Option<Instant> = None;
+    let mut next_scan = Instant::now();
     loop {
         {
             let mut state = run.status.lock().unwrap();
@@ -562,8 +618,39 @@ fn monitor(child: &mut Child, port: Option<u16>, run: &Run) -> Result<()> {
             state.probe_requested = false;
         }
         let status = child.try_wait().map_err(Failure::internal)?;
-        if let Some(port) = port {
-            match listeners::probe(port, child.id()).map_err(Failure::internal)? {
+        if let Some(port) = current {
+            let leader = child.id();
+            let probe = listeners::probe(port, leader).map_err(Failure::internal)?;
+            let serving = matches!(probe, Probe::Owned(_)) && status.is_none();
+            // Look for the server on other ports while its expected port is not serving.
+            let mut moved = None;
+            let foreign = matches!(probe, Probe::Foreign(_));
+            if !serving && status.is_none() && (foreign || Instant::now() >= next_scan) {
+                next_scan = Instant::now() + Duration::from_millis(500);
+                moved = listeners::elsewhere(port, leader).map_err(Failure::internal)?;
+                if moved.is_none() {
+                    stray_since = None;
+                }
+            }
+            if let Some((actual, url)) = moved {
+                let since = *stray_since.get_or_insert_with(Instant::now);
+                // A foreign listener on the expected port means the server has already moved.
+                let settled = foreign || since.elapsed() >= STRAY_GRACE;
+                if settled && policy == Policy::Automatic {
+                    adopt(run, actual, url, format!("[devhub] The server is listening on port {actual}, not the suggested port {port}. Using port {actual}."));
+                    current = Some(actual);
+                    stray_since = None;
+                    was_ready = true;
+                    continue;
+                }
+                if settled {
+                    return Err(Failure::new(
+                        "wrong_port",
+                        format!("The server is listening on port {actual}, not on its fixed port {port}. Make the startup command use $PORT or port {port}, e.g. add --port \"$PORT\" --strictPort for Vite."),
+                    ));
+                }
+            }
+            match probe {
                 Probe::Foreign(owner) => {
                     return Err(Failure::new(
                         "port_conflict",
@@ -572,6 +659,7 @@ fn monitor(child: &mut Child, port: Option<u16>, run: &Run) -> Result<()> {
                 }
                 Probe::Owned(url) if status.is_none() => {
                     was_ready = true;
+                    stray_since = None;
                     run.update(|s| {
                         if s.state != Phase::Stopping {
                             s.state = Phase::Ready;
@@ -592,13 +680,42 @@ fn monitor(child: &mut Child, port: Option<u16>, run: &Run) -> Result<()> {
                         }
                     });
                     if Instant::now() >= deadline {
-                        return Err(Failure::new("startup_timeout",format!("No managed listener on port {port} after 30 seconds. Check the command uses PORT and inspect get_logs.")));
+                        return Err(if policy == Policy::Automatic {
+                            no_listener()
+                        } else {
+                            Failure::new("startup_timeout", format!("Nothing listening on fixed port {port} after 30 seconds. Check the command uses PORT or port {port}, and inspect get_logs."))
+                        });
                     }
                 }
             }
+        } else if follow && status.is_none() {
+            if Instant::now() >= next_scan {
+                next_scan = Instant::now() + Duration::from_millis(250);
+                match listeners::elsewhere(0, child.id()).map_err(Failure::internal)? {
+                    Some((actual, url)) => {
+                        let since = *stray_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= FOLLOW_SETTLE {
+                            adopt(
+                                run,
+                                actual,
+                                url,
+                                format!("[devhub] The server chose port {actual}."),
+                            );
+                            current = Some(actual);
+                            stray_since = None;
+                            was_ready = true;
+                            continue;
+                        }
+                    }
+                    None => stray_since = None,
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(no_listener());
+            }
         }
         if let Some(exit) = status {
-            if port.is_none() && exit.success() {
+            if port.is_none() && !follow && exit.success() {
                 return Ok(());
             }
             return Err(Failure::new(
@@ -606,7 +723,7 @@ fn monitor(child: &mut Child, port: Option<u16>, run: &Run) -> Result<()> {
                 format!("Server exited with {exit}. See get_logs for its output."),
             ));
         }
-        let interval = if was_ready || port.is_none() {
+        let interval = if was_ready || (port.is_none() && !follow) {
             Duration::from_secs(1)
         } else {
             Duration::from_millis(100)
@@ -656,4 +773,123 @@ fn terminate(child: &mut Child) -> std::io::Result<()> {
     }
     child.wait()?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn serve(port: u16) -> String {
+        format!("exec python3 -m http.server {port} --bind 127.0.0.1")
+    }
+
+    /// A manager in a private config folder with one service.
+    fn fixture(
+        name: &str,
+        policy: Policy,
+        fixed: Option<u16>,
+        command: String,
+    ) -> (Arc<Manager>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("devhub-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manager = Manager::open(&dir).unwrap();
+        manager
+            .save(Service {
+                id: name.into(),
+                name: name.into(),
+                folder: dir.to_string_lossy().into(),
+                command,
+                port: fixed,
+                group: "Test".into(),
+                port_policy: Some(policy),
+            })
+            .unwrap();
+        (manager, dir)
+    }
+
+    fn finish(manager: &Manager, dir: &Path, id: &str) -> String {
+        let logs = manager.logs(id, 50).unwrap().join("\n");
+        manager.shutdown();
+        fs::remove_dir_all(dir).unwrap();
+        logs
+    }
+
+    #[test]
+    fn automatic_without_port_variable_follows_the_server() {
+        let chosen = free_port();
+        let command = format!("printenv PORT || echo no-port-set; {}", serve(chosen));
+        let (manager, dir) = fixture("follow", Policy::Automatic, None, command);
+        let status = manager.ensure(&dir.to_string_lossy(), "follow").unwrap();
+        let logs = finish(&manager, &dir, "follow");
+        assert_eq!(status.runtime.port, Some(chosen));
+        assert_eq!(
+            status.runtime.url,
+            Some(format!("http://127.0.0.1:{chosen}"))
+        );
+        assert!(logs.contains("no-port-set"), "PORT was set: {logs}");
+        assert!(logs.contains(&format!("chose port {chosen}")), "{logs}");
+    }
+
+    #[test]
+    fn automatic_adopts_a_server_that_ignores_its_suggested_port() {
+        let chosen = free_port();
+        let command = format!("echo \"suggested $PORT\"; {}", serve(chosen));
+        let (manager, dir) = fixture("ignores", Policy::Automatic, None, command);
+        let status = manager.ensure(&dir.to_string_lossy(), "ignores").unwrap();
+        let logs = finish(&manager, &dir, "ignores");
+        assert_eq!(status.runtime.port, Some(chosen));
+        assert!(logs.contains("not the suggested port"), "{logs}");
+    }
+
+    #[test]
+    fn fixed_port_reports_a_server_on_another_port() {
+        let (fixed, actual) = (free_port(), free_port());
+        let (manager, dir) = fixture("fixed-moves", Policy::Fixed, Some(fixed), serve(actual));
+        let started = Instant::now();
+        let error = manager
+            .ensure(&dir.to_string_lossy(), "fixed-moves")
+            .err()
+            .unwrap();
+        finish(&manager, &dir, "fixed-moves");
+        assert_eq!(error.code, "wrong_port");
+        assert!(
+            error.message.contains(&actual.to_string())
+                && error.message.contains(&fixed.to_string())
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn port_variable_detection() {
+        for yes in [
+            "vite --port $PORT",
+            "x --port \"$PORT\"",
+            "x -p ${PORT}",
+            "x -p ${PORT:-3000}",
+            "x -p $PORT/",
+        ] {
+            assert!(uses_port(yes), "{yes}");
+        }
+        for no in [
+            "npm run dev",
+            "printenv PORT",
+            "echo $PORTAL",
+            "echo $PORT_NUMBER",
+        ] {
+            assert!(!uses_port(no), "{no}");
+        }
+    }
 }

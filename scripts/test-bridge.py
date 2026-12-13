@@ -62,12 +62,16 @@ class Client:
 
 
 @contextlib.contextmanager
-def desktop(env):
+def desktop(env, access=True):
     app = subprocess.Popen([APP], env=env)
     try:
         def connected():
             assert app.poll() is None, "Desktop exited during setup"
-            return subprocess.run([CTL, "list"], env=env, capture_output=True).returncode == 0
+            run = subprocess.run([CTL, "list"], env=env, capture_output=True, text=True)
+            if access:
+                return run.returncode == 0
+            # With agent access off, a refusal from the app proves the socket is listening.
+            return run.returncode != 0 and "mcp_disabled" in run.stderr
         eventually(connected)
         yield
     finally:
@@ -120,12 +124,17 @@ def test(temp, with_agents):
         external.bind(("127.0.0.1", 0))
         external.listen()
         fixed = external.getsockname()[1]
+        with socket.socket() as spare:
+            spare.bind(("127.0.0.1", 0))
+            drift_port = spare.getsockname()[1]
         services = [
             service("frontend", "frontend", ROOT, 'npm run dev -- --port "$PORT" --strictPort'),
             service("web-a", "web", repo, command), service("web-b", "web", worktree, command),
             service("taken", "fixed", repo, command, port=fixed, port_policy="fixed"),
             service("race", "race", repo, 'echo "$PORT" > assigned; while [ ! -f go ]; do sleep .05; done; ' + command),
             service("broken", "broken", repo, "echo startup-diagnostic >&2; exit 7"),
+            # No $PORT in the command, like plain `npm run dev`: DevHub follows the server's own port.
+            service("drift", "drift", repo, f"exec {shlex.quote(sys.executable)} -u -m http.server {drift_port} --bind 127.0.0.1"),
         ]
         (config / "services.json").write_text(json.dumps(services))
         def cli(*args):
@@ -166,6 +175,10 @@ def test(temp, with_agents):
                 recovered = start.result(timeout=12)
                 assert recovered["port"] != port and recovered["state"] == "ready"
                 assert "Trying another port" in str(cli("logs", "race"))
+            drift = cli("ensure", "drift", repo)
+            assert drift["port"] == drift_port and drift["url"].endswith(f":{drift_port}"), drift
+            assert f"chose port {drift_port}" in str(cli("logs", "drift"))
+            cli("stop", "drift")
             web_a = cli("ensure", "web", repo)
             web_b = cli("ensure", "web", worktree)
             assert web_a["id"] != web_b["id"] and web_a["port"] != web_b["port"]
@@ -179,7 +192,26 @@ def test(temp, with_agents):
         with desktop(env):
             assert "startup-diagnostic" in str(cli("logs", "broken"))
             assert all(r["state"] == "stopped" for r in cli("list")["services"])
-    print("Passed desktop, MCP, CLI, readiness, port races, worktrees, disk logs and quit cleanup", flush=True)
+
+        # The dashboard's Agent access switch persists as this marker file.
+        disabled = config / "agent-access.disabled"
+        disabled.touch()
+        with desktop(env, access=False), contextlib.closing(Client(env)) as client:
+            assert len(client.rpc("tools/list", {})["tools"]) == 4
+            calls = [("list_services", {}), ("ensure_running", {"folder": str(repo), "service": "web"}),
+                     ("stop_service", {"id": "web-a"}), ("get_logs", {"id": "broken"})]
+            for name, args in calls:
+                assert client.tool(name, **args)["error"]["code"] == "mcp_disabled", name
+            for args in [["list"], ["ensure", "web", repo], ["stop", "web-a"], ["logs", "broken"]]:
+                run = subprocess.run([CTL, *map(str, args)], env=env, capture_output=True, text=True)
+                assert run.returncode == 1 and json.loads(run.stderr)["error"]["code"] == "mcp_disabled", run
+            assert disabled.exists()
+        disabled.unlink()
+        with desktop(env):
+            # Refused ensure calls must not have started anything.
+            assert all(r["state"] == "stopped" for r in cli("list")["services"])
+    print("Passed desktop, MCP, CLI, readiness, port races, worktrees, disk logs, quit cleanup"
+          ", automatic port adoption and the agent access switch", flush=True)
 
 
 if __name__ == "__main__":
