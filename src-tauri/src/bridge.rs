@@ -99,7 +99,7 @@ impl Bridge {
         if !state.enabled {
             return Err(Failure::new(
                 "mcp_disabled",
-                "Agent access is off. Turn it on in DevHub’s MCP tab to use this tool.",
+                "Agent access is off. Turn it on in Hearth’s MCP tab to use this tool.",
             ));
         }
         state.activity.active_calls += 1;

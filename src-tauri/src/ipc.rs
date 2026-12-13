@@ -109,9 +109,9 @@ impl Drop for Endpoint {
     }
 }
 pub fn directory() -> PathBuf {
-    std::env::var_os("DEVHUB_RUNTIME_DIR")
+    std::env::var_os("HEARTH_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/tmp/devhub-{}", unsafe { libc::geteuid() })))
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/hearth-{}", unsafe { libc::geteuid() })))
 }
 pub fn listen(dir: &Path, manager: Arc<Manager>, bridge: Arc<Bridge>) -> io::Result<Endpoint> {
     match DirBuilder::new().mode(0o700).create(dir) {
@@ -122,7 +122,7 @@ pub fn listen(dir: &Path, manager: Arc<Manager>, bridge: Arc<Bridge>) -> io::Res
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "DevHub needs a private, user-owned runtime directory (0700).",
+            "Hearth needs a private, user-owned runtime directory (0700).",
         ));
     }
     let lock = OpenOptions::new()
@@ -134,14 +134,14 @@ pub fn listen(dir: &Path, manager: Arc<Manager>, bridge: Arc<Bridge>) -> io::Res
         .open(dir.join("instance.lock"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::other(
-            "Another DevHub instance is already running.",
+            "Another Hearth instance is already running.",
         ));
     }
     let path = dir.join("control.sock");
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if !meta.file_type().is_socket() {
             return Err(io::Error::other(
-                "Expected a Unix socket at DevHub's control path.",
+                "Expected a Unix socket at Hearth's control path.",
             ));
         }
         fs::remove_file(&path)?;
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn dashboard_switch_blocks_all_tools_and_persists() {
         let config = std::env::temp_dir().join(format!(
-            "devhub-access-test-{}-{:?}",
+            "hearth-access-test-{}-{:?}",
             std::process::id(),
             thread::current().id()
         ));

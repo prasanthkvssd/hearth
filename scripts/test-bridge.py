@@ -14,8 +14,8 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / "src-tauri/target/release/bundle/macos/DevHub.app/Contents/MacOS/devhub"
-CTL = ROOT / "bin/devhubctl.cjs"
+APP = ROOT / "src-tauri/target/release/bundle/macos/Hearth.app/Contents/MacOS/hearth"
+CTL = ROOT / "bin/hearthctl.cjs"
 
 
 def eventually(check, seconds=15):
@@ -76,7 +76,7 @@ def desktop(env, access=True):
         yield
     finally:
         if app.poll() is None:
-            # Target this fixture's PID. Another DevHub window may be in use.
+            # Target this fixture's PID. Another Hearth window may be in use.
             code = f'ObjC.import("AppKit"); $.NSRunningApplication.runningApplicationWithProcessIdentifier({app.pid}).terminate'
             subprocess.run(["osascript", "-l", "JavaScript", "-e", code], check=True, stdout=subprocess.DEVNULL)
             app.wait(timeout=12)
@@ -85,9 +85,9 @@ def desktop(env, access=True):
 def agent_test(runtime, env):
     def start_agent():
         cmd = ["codex", "exec", "--ephemeral", "--json", "--color", "never", "--sandbox", "read-only",
-               "-C", str(ROOT), "-c", "mcp_servers.devhub.env.DEVHUB_RUNTIME_DIR=" + json.dumps(str(runtime)),
-               "-c", 'mcp_servers.devhub.tools.list_services.approval_mode="approve"',
-               "-c", 'mcp_servers.devhub.tools.ensure_running.approval_mode="approve"',
+               "-C", str(ROOT), "-c", "mcp_servers.hearth.env.HEARTH_RUNTIME_DIR=" + json.dumps(str(runtime)),
+               "-c", 'mcp_servers.hearth.tools.list_services.approval_mode="approve"',
+               "-c", 'mcp_servers.hearth.tools.ensure_running.approval_mode="approve"',
                "Start the frontend."]
         run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=150)
         if run.returncode:
@@ -109,10 +109,10 @@ def agent_test(runtime, env):
 def test(temp, with_agents):
     runtime, config = temp / "socket", temp / "config"
     config.mkdir()
-    env = dict(os.environ, DEVHUB_CONFIG_DIR=str(config), DEVHUB_RUNTIME_DIR=str(runtime))
+    env = dict(os.environ, HEARTH_CONFIG_DIR=str(config), HEARTH_RUNTIME_DIR=str(runtime))
     repo, worktree = temp / "project", temp / "second"
     subprocess.run(["git", "init", "-q", repo], check=True)
-    subprocess.run(["git", "-C", repo, "-c", "user.name=DevHub", "-c", "user.email=test@localhost",
+    subprocess.run(["git", "-C", repo, "-c", "user.name=Hearth", "-c", "user.email=test@localhost",
                     "commit", "-q", "--allow-empty", "-m", "Fixture"], check=True)
     subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", worktree], check=True)
     command = f'exec {shlex.quote(sys.executable)} -u -m http.server "$PORT" --bind 127.0.0.1'
@@ -133,7 +133,7 @@ def test(temp, with_agents):
             service("taken", "fixed", repo, command, port=fixed, port_policy="fixed"),
             service("race", "race", repo, 'echo "$PORT" > assigned; while [ ! -f go ]; do sleep .05; done; ' + command),
             service("broken", "broken", repo, "echo startup-diagnostic >&2; exit 7"),
-            # No $PORT in the command, like plain `npm run dev`: DevHub follows the server's own port.
+            # No $PORT in the command, like plain `npm run dev`: Hearth follows the server's own port.
             service("drift", "drift", repo, f"exec {shlex.quote(sys.executable)} -u -m http.server {drift_port} --bind 127.0.0.1"),
         ]
         (config / "services.json").write_text(json.dumps(services))
@@ -188,7 +188,7 @@ def test(temp, with_agents):
         with socket.create_connection(("127.0.0.1", fixed), timeout=2):
             pass
         closed = subprocess.run([CTL, "list"], env=env, capture_output=True, text=True)
-        assert json.loads(closed.stderr)["error"]["code"] == "devhub_unavailable"
+        assert json.loads(closed.stderr)["error"]["code"] == "hearth_unavailable"
         with desktop(env):
             assert "startup-diagnostic" in str(cli("logs", "broken"))
             assert all(r["state"] == "stopped" for r in cli("list")["services"])
@@ -217,5 +217,5 @@ def test(temp, with_agents):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agents", action="store_true", help="also run two fresh local Codex sessions")
-    with tempfile.TemporaryDirectory(prefix="devhub-test-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="hearth-test-", dir="/tmp") as tmp:
         test(Path(tmp), parser.parse_args().agents)

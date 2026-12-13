@@ -29,14 +29,14 @@ async fn stop(state: Store<'_>, id: String) -> Result<()> {
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || manager.stop(&id))
         .await
-        .map_err(|e| manager::Failure::new("devhub_error", e.to_string()))?
+        .map_err(|e| manager::Failure::new("hearth_error", e.to_string()))?
 }
 #[tauri::command]
 async fn remove(state: Store<'_>, id: String) -> Result<()> {
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || manager.remove(&id))
         .await
-        .map_err(|e| manager::Failure::new("devhub_error", e.to_string()))?
+        .map_err(|e| manager::Failure::new("hearth_error", e.to_string()))?
 }
 #[tauri::command]
 fn logs(state: Store<'_>, id: String) -> Result<Vec<String>> {
@@ -89,14 +89,30 @@ fn ports() -> std::result::Result<String, String> {
         text.into_owned()
     })
 }
+/// Hearth was called DevHub, with config under `local.devhub.manager`. Move that
+/// folder to the new identifier's path once, so saved services carry over.
+fn adopt_legacy_config(dir: &std::path::Path) {
+    let Some(legacy) = dir.parent().map(|p| p.join("local.devhub.manager")) else { return };
+    if dir.exists() || !legacy.is_dir() {
+        return;
+    }
+    if let Err(error) = std::fs::rename(&legacy, dir) {
+        eprintln!("Could not move {} to {}: {error}", legacy.display(), dir.display());
+    }
+}
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let dir = std::env::var_os("DEVHUB_CONFIG_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or(app.path().app_config_dir()?);
+            let dir = match std::env::var_os("HEARTH_CONFIG_DIR") {
+                Some(dir) => std::path::PathBuf::from(dir),
+                None => {
+                    let dir = app.path().app_config_dir()?;
+                    adopt_legacy_config(&dir);
+                    dir
+                }
+            };
             let manager = Manager::open(&dir)?;
             let bridge = Arc::new(Bridge::load(&dir)?);
             #[cfg(unix)]
@@ -122,7 +138,7 @@ fn main() {
             set_mcp_enabled
         ])
         .build(tauri::generate_context!())
-        .expect("DevHub startup failed")
+        .expect("Hearth startup failed")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 app.state::<Arc<Manager>>().shutdown();

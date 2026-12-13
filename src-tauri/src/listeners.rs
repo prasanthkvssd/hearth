@@ -218,7 +218,7 @@ pub fn elsewhere(port: u16, leader: u32) -> io::Result<Option<(u16, String)>> {
 pub fn select_port(preferred: Option<u16>, reserved: &[u16]) -> Result<u16, String> {
     if let Some(port) = preferred {
         if reserved.contains(&port) {
-            return Err(format!("Port {port} is assigned to another DevHub service"));
+            return Err(format!("Port {port} is assigned to another Hearth service"));
         }
         if let Some(other) = listeners(port).map_err(|e| e.to_string())?.first() {
             return Err(format!("Port {port} is occupied by {}", other.describe()));

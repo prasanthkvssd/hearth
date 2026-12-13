@@ -2,7 +2,7 @@
   import {onMount} from 'svelte';
   import {invoke} from '@tauri-apps/api/core';
 
-  const tools = __DEVHUB_TOOLS__;
+  const tools = __HEARTH_TOOLS__;
   let status = $state(null);
   let saving = $state(false);
   let readError = $state('');
@@ -69,7 +69,7 @@
       </button>
     {/if}
   </div>
-  <p id="access-help">Turning this off blocks new calls from MCP clients and devhubctl. Running servers stay up.</p>
+  <p id="access-help">Turning this off blocks new calls from MCP clients and hearthctl. Running servers stay up.</p>
   {#if status?.supported}
     <dl class="activity">
       <div><dt>Calls in progress</dt><dd>{status.active_calls}</dd></div>

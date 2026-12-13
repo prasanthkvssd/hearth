@@ -32,7 +32,7 @@ impl Failure {
         }
     }
     fn internal(e: impl fmt::Display) -> Self {
-        Self::new("devhub_error", e.to_string())
+        Self::new("hearth_error", e.to_string())
     }
 }
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -64,14 +64,14 @@ impl Service {
         })
     }
     /// Automatic without `$PORT` in the command: the server picks its own port, as it
-    /// would in a terminal, and DevHub follows it. Windows cannot see a server's ports,
-    /// so there DevHub always assigns one.
+    /// would in a terminal, and Hearth follows it. Windows cannot see a server's ports,
+    /// so there Hearth always assigns one.
     fn follows_server(&self) -> bool {
         cfg!(unix) && self.policy() == Policy::Automatic && !uses_port(&self.command)
     }
 }
 
-/// Whether a command passes DevHub's port on, as `$PORT`, `${PORT}` or `${PORT:-…}`.
+/// Whether a command passes Hearth's port on, as `$PORT`, `${PORT}` or `${PORT:-…}`.
 fn uses_port(command: &str) -> bool {
     let bare = command.match_indices("$PORT").any(|(i, m)| {
         !command[i + m.len()..].starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric())
@@ -192,7 +192,7 @@ fn folder_key(folder: &str) -> PathBuf {
 fn unknown(id: &str) -> Failure {
     Failure::new(
         "service_not_registered",
-        format!("Unknown service {id:?}. Add it once in the DevHub dashboard."),
+        format!("Unknown service {id:?}. Add it once in the Hearth dashboard."),
     )
 }
 
@@ -271,7 +271,7 @@ impl Manager {
         }
         let mut data = self.data.lock().unwrap();
         if data.removing.contains(&service.id) || data.closing {
-            return Err(Failure::new("busy", "DevHub is stopping this service."));
+            return Err(Failure::new("busy", "Hearth is stopping this service."));
         }
         if data.services.iter().any(|s| {
             s.id != service.id
@@ -300,7 +300,7 @@ impl Manager {
         if data.closing || data.removing.contains(&service.id) {
             return Err(Failure::new(
                 "busy",
-                "DevHub is shutting down or removing this service.",
+                "Hearth is shutting down or removing this service.",
             ));
         }
         if let Some(run) = data.runs.get(&service.id) {
@@ -322,7 +322,7 @@ impl Manager {
                         || run.launched.port != service.port
                     {
                         return Err(Failure::new("configuration_changed",
-                            "The service definition changed since this run started. Restart it in DevHub to use the saved configuration."));
+                            "The service definition changed since this run started. Restart it in Hearth to use the saved configuration."));
                     }
                 }
                 return Ok(run.clone());
@@ -347,7 +347,7 @@ impl Manager {
         thread::spawn(move || {
             let outcome = owner.supervise(&service, &worker);
             if let Err(error) = &outcome {
-                run_logs::append(&worker.logs, format!("[devhub] {error}"));
+                run_logs::append(&worker.logs, format!("[hearth] {error}"));
             }
             worker.update(|s| {
                 let error = outcome.err();
@@ -391,7 +391,7 @@ impl Manager {
         let service = matches.next().cloned().ok_or_else(|| {
             Failure::new(
                 "service_not_registered",
-                format!("Add {name:?} for {folder:?} once in the DevHub dashboard."),
+                format!("Add {name:?} for {folder:?} once in the Hearth dashboard."),
             )
         })?;
         if matches.next().is_some() {
@@ -483,7 +483,7 @@ impl Manager {
                     && e.code == "port_conflict"
                     && used.len() < 3
                 {
-                    run_logs::append(&run.logs, format!("[devhub] {e}. Trying another port."));
+                    run_logs::append(&run.logs, format!("[hearth] {e}. Trying another port."));
                     used.extend(port);
                     continue;
                 }
@@ -501,7 +501,7 @@ impl Manager {
         };
         if let Some(r) = run {
             let s = r.wait(|s| !s.state.active());
-            if let Some(error) = s.error.filter(|e| e.code == "devhub_error") {
+            if let Some(error) = s.error.filter(|e| e.code == "hearth_error") {
                 return Err(error);
             }
         }
@@ -545,7 +545,7 @@ impl Manager {
 }
 
 fn port_required() -> Failure {
-    Failure::new("port_policy_required","Choose a fixed or automatic port in DevHub and restart the service to enable verified URLs.")
+    Failure::new("port_policy_required","Choose a fixed or automatic port in Hearth and restart the service to enable verified URLs.")
 }
 fn spawn(s: &Service, port: Option<u16>) -> std::io::Result<Child> {
     #[cfg(unix)]
@@ -571,11 +571,11 @@ fn spawn(s: &Service, port: Option<u16>) -> std::io::Result<Child> {
         .spawn()
 }
 
-/// How long a server may listen only on an unexpected port before DevHub acts on it.
+/// How long a server may listen only on an unexpected port before Hearth acts on it.
 /// Some servers open a debugger or helper port before their main one.
 const STRAY_GRACE: Duration = Duration::from_secs(2);
 /// How long a server that picks its own port gets to open all its ports before
-/// DevHub takes the lowest one.
+/// Hearth takes the lowest one.
 const FOLLOW_SETTLE: Duration = Duration::from_secs(1);
 
 fn adopt(run: &Run, actual: u16, url: String, note: String) {
@@ -594,8 +594,8 @@ fn no_listener() -> Failure {
     Failure::new("startup_timeout", "No listener from this server after 30 seconds. Check that the startup command starts a server, and inspect get_logs.")
 }
 
-/// Watches one launch. `port` is the port DevHub assigned, if any. With `follow`,
-/// DevHub assigned none and waits for the server to open its own.
+/// Watches one launch. `port` is the port Hearth assigned, if any. With `follow`,
+/// Hearth assigned none and waits for the server to open its own.
 fn monitor(
     child: &mut Child,
     port: Option<u16>,
@@ -637,7 +637,7 @@ fn monitor(
                 // A foreign listener on the expected port means the server has already moved.
                 let settled = foreign || since.elapsed() >= STRAY_GRACE;
                 if settled && policy == Policy::Automatic {
-                    adopt(run, actual, url, format!("[devhub] The server is listening on port {actual}, not the suggested port {port}. Using port {actual}."));
+                    adopt(run, actual, url, format!("[hearth] The server is listening on port {actual}, not the suggested port {port}. Using port {actual}."));
                     current = Some(actual);
                     stray_since = None;
                     was_ready = true;
@@ -699,7 +699,7 @@ fn monitor(
                                 run,
                                 actual,
                                 url,
-                                format!("[devhub] The server chose port {actual}."),
+                                format!("[hearth] The server chose port {actual}."),
                             );
                             current = Some(actual);
                             stray_since = None;
@@ -798,7 +798,7 @@ mod tests {
         fixed: Option<u16>,
         command: String,
     ) -> (Arc<Manager>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("devhub-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hearth-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let manager = Manager::open(&dir).unwrap();

@@ -70,7 +70,7 @@ pub fn create(root: &Path, id: &str) -> io::Result<Logs> {
 pub fn append(logs: &Logs, line: String) {
     let mut log = logs.lock().unwrap();
     if let Err(error) = writeln!(log.file, "{line}") {
-        eprintln!("Could not write DevHub log: {error}");
+        eprintln!("Could not write Hearth log: {error}");
     }
     if log.tail.len() == TAIL_LINES {
         log.tail.pop_front();

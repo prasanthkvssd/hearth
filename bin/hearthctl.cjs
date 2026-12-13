@@ -21,7 +21,7 @@ const tools = [
 function fault(code, message) { return Object.assign(new Error(message), {code}); }
 function validate(name, args) {
   const definition = tools.find(t => t.name === name);
-  if (!definition) throw fault('unknown_tool', 'Unknown DevHub tool.');
+  if (!definition) throw fault('unknown_tool', 'Unknown Hearth tool.');
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw fault('invalid_arguments', 'Expected an arguments object.');
   const {properties, required} = definition.inputSchema;
   for (const key of required) {
@@ -38,9 +38,9 @@ function validate(name, args) {
 
 async function call(name, args) {
   validate(name, args);
-  if (!process.getuid) throw fault('unsupported_platform', 'The DevHub agent bridge requires a Unix socket.');
-  const dir = process.env.DEVHUB_RUNTIME_DIR || '/tmp/devhub-' + process.getuid();
-  const unavailable = () => fault('devhub_unavailable', 'Open the DevHub desktop app on this machine, then retry.');
+  if (!process.getuid) throw fault('unsupported_platform', 'The Hearth agent bridge requires a Unix socket.');
+  const dir = process.env.HEARTH_RUNTIME_DIR || '/tmp/hearth-' + process.getuid();
+  const unavailable = () => fault('hearth_unavailable', 'Open the Hearth desktop app on this machine, then retry.');
   const meta = await fs.promises.lstat(dir).catch(e => {
     if (e.code === 'ENOENT') throw unavailable();
     throw e;
@@ -54,7 +54,7 @@ async function call(name, args) {
     socket.on('connect', () => socket.write(JSON.stringify({tool: name, arguments: args}) + '\n'));
     socket.on('data', chunk => chunks.push(chunk));
     socket.on('error', e => reject(['ENOENT', 'ECONNREFUSED'].includes(e.code) ? unavailable() : e));
-    socket.setTimeout(150000, () => socket.destroy(fault('request_timeout', 'DevHub did not respond in time. Check list_services.')));
+    socket.setTimeout(150000, () => socket.destroy(fault('request_timeout', 'Hearth did not respond in time. Check list_services.')));
     socket.on('end', () => {
       try {
         const reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -85,7 +85,7 @@ async function mcp() {
         if (typeof version !== 'string') { rpcError(req.id, -32602, 'Missing protocolVersion'); break; }
         initialized = true;
         ok({protocolVersion: versions.includes(version) ? version : versions[0], capabilities: {tools: {}},
-            serverInfo: {name: 'devhub', version: '0.1.0'}, instructions: 'Use ensure_running for registered local dev servers. The desktop app owns their lifetime.'});
+            serverInfo: {name: 'hearth', version: '0.1.0'}, instructions: 'Use ensure_running for registered local dev servers. The desktop app owns their lifetime.'});
         break;
       }
       case 'ping': ok({}); break;
@@ -110,11 +110,11 @@ async function mcp() {
 }
 
 const usage = [
-  'devhubctl list [folder]',
-  'devhubctl ensure <service> [folder]   (defaults to the current directory)',
-  'devhubctl stop <id>',
-  'devhubctl logs <id> [lines]',
-  'devhubctl mcp',
+  'hearthctl list [folder]',
+  'hearthctl ensure <service> [folder]   (defaults to the current directory)',
+  'hearthctl stop <id>',
+  'hearthctl logs <id> [lines]',
+  'hearthctl mcp',
 ].join('\n');
 async function main([command, ...args]) {
   if (command === 'mcp' && !args.length) return mcp();
@@ -132,7 +132,7 @@ module.exports = {tools};
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch(error => {
-    console.error(JSON.stringify({error: {code: error.code || 'devhub_error', message: error.message}}));
+    console.error(JSON.stringify({error: {code: error.code || 'hearth_error', message: error.message}}));
     process.exitCode = 1;
   });
 }

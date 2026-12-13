@@ -6,9 +6,9 @@ const tabs = [
   {name: 'MCP', icon: '⇄', description: 'Local agent access and available tools.'},
 ];
 const policyHints = {
-  automatic: 'The server picks its port, as in a terminal, and DevHub follows it. Put $PORT in the command to have DevHub choose a free one.',
-  fixed: 'The server must listen on this port. DevHub names the process holding it, or the port the server used instead.',
-  process: 'DevHub tracks the process only. There is no URL, so agents cannot start it with ensure_running.',
+  automatic: 'The server picks its port, as in a terminal, and Hearth follows it. Put $PORT in the command to have Hearth choose a free one.',
+  fixed: 'The server must listen on this port. Hearth names the process holding it, or the port the server used instead.',
+  process: 'Hearth tracks the process only. There is no URL, so agents cannot start it with ensure_running.',
 };
 import {onMount, tick} from 'svelte'; import {invoke} from '@tauri-apps/api/core'; import {open} from '@tauri-apps/plugin-dialog'; import {openUrl} from '@tauri-apps/plugin-opener';
 let rows=$state([]), tab=$state('Services'), editing=$state(null), selected=$state(null), output=$state(''), error=$state(''), formError=$state(''), busy=$state(false), search=$state('');
@@ -47,7 +47,7 @@ function remove(){if(confirm('Stop and remove this server?'))action(async()=>{aw
 async function control(id,cmd){await action(async()=>{if(cmd==='restart'){await invoke('stop',{id});await invoke('start',{id})}else await invoke(cmd,{id})})}
 async function bulk(cmd){await action(async()=>{let failures=[];for(const r of rows){if((cmd==='start'&&!active(r))||(cmd==='stop'&&active(r))){try{await invoke(cmd,{id:r.service.id})}catch(e){failures.push(r.service.name+': '+message(e))}}}if(failures.length)throw failures.join('\n')})}
 </script>
-<div class="layout"><aside><h2>◈ DevHub</h2><small>LOCAL WORKSPACE</small>
+<div class="layout"><aside><h2>◈ Hearth</h2><small>LOCAL WORKSPACE</small>
   <nav aria-label="Sections">
     {#each tabs as item}
       <button class:active={tab === item.name} aria-current={tab === item.name ? 'page' : undefined} onclick={() => show(item.name)}>
