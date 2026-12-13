@@ -92,12 +92,18 @@ fn ports() -> std::result::Result<String, String> {
 /// Hearth was called DevHub, with config under `local.devhub.manager`. Move that
 /// folder to the new identifier's path once, so saved services carry over.
 fn adopt_legacy_config(dir: &std::path::Path) {
-    let Some(legacy) = dir.parent().map(|p| p.join("local.devhub.manager")) else { return };
+    let Some(legacy) = dir.parent().map(|p| p.join("local.devhub.manager")) else {
+        return;
+    };
     if dir.exists() || !legacy.is_dir() {
         return;
     }
     if let Err(error) = std::fs::rename(&legacy, dir) {
-        eprintln!("Could not move {} to {}: {error}", legacy.display(), dir.display());
+        eprintln!(
+            "Could not move {} to {}: {error}",
+            legacy.display(),
+            dir.display()
+        );
     }
 }
 fn main() {
