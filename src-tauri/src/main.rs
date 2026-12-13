@@ -194,23 +194,37 @@ fn terminate(r: &mut Running) -> Result<()> {
 }
 #[tauri::command]
 fn stop(state: State<Store>, id: String) -> Result<()> {
-    let mut d = state.data.lock().map_err(err)?;
-    if let Some(r) = d.running.get_mut(&id) {
-        terminate(r)?;
+    // Terminate outside the lock: terminate() can block for up to ~2s waiting
+    // for the process group to exit, and holding the data mutex that long
+    // would freeze every other command (the UI polls list/logs every 1.5s).
+    let r = {
+        let mut d = state.data.lock().map_err(err)?;
+        d.running.remove(&id)
+    };
+    if let Some(mut r) = r {
+        terminate(&mut r)?;
+        // Keep the (dead) entry so its logs stay readable until the next
+        // start; don't clobber an instance started in the meantime.
+        let mut d = state.data.lock().map_err(err)?;
+        d.running.entry(id).or_insert(r);
     }
     Ok(())
 }
 #[tauri::command]
 fn remove(state: State<Store>, id: String) -> Result<()> {
-    let mut d = state.data.lock().map_err(err)?;
-    if let Some(r) = d.running.get_mut(&id) {
-        terminate(r)?;
+    // Take the running entry out first so terminate() runs without the lock.
+    let r = {
+        let mut d = state.data.lock().map_err(err)?;
+        d.running.remove(&id)
+    };
+    if let Some(mut r) = r {
+        terminate(&mut r)?;
     }
+    let mut d = state.data.lock().map_err(err)?;
     let mut next = d.services.clone();
     next.retain(|s| s.id != id);
     persist(&state.path, &next)?;
     d.services = next;
-    d.running.remove(&id);
     Ok(())
 }
 #[tauri::command]
@@ -313,6 +327,10 @@ fn main() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 let state = app.state::<Store>();
+                // Intentionally holds the lock while terminating: at exit
+                // there is nothing left to keep responsive, and blocking
+                // in-flight commands prevents a start from sneaking in a
+                // process we would then orphan.
                 if let Ok(mut d) = state.data.lock() {
                     for r in d.running.values_mut() {
                         let _ = terminate(r);
