@@ -28,6 +28,25 @@ open src-tauri/target/release/bundle/macos/Hearth.app
 
 For development: `npm run tauri dev`.
 
+## macOS permissions
+
+macOS protects the Documents, Desktop and Downloads folders. A server started by Hearth can read them only if Hearth itself may, so for projects in those folders, give Hearth access: **System Settings → Privacy & Security → Full Disk Access**, add `Hearth.app`, then quit and reopen it. **Files & Folders → Documents Folder** is enough if all your projects are in Documents.
+
+Without it, servers fail at once with errors such as `EPERM: process.cwd failed` (npm) or `Operation not permitted` (exit 126). They work when Hearth is started from a terminal or with `npm run tauri dev`, because Hearth then borrows the terminal's permissions.
+
+A plain build is ad-hoc signed, and macOS treats each rebuild as a new app, so the permission is lost every time you rebuild. To keep it, sign every build with the same certificate:
+
+1. In Keychain Access, choose **Certificate Assistant → Create a Certificate…**: name it `Hearth Local Signing`, identity type **Self Signed Root**, certificate type **Code Signing**. Then open the certificate and set **Trust → Code Signing** to **Always Trust**.
+2. Build with it:
+
+   ```sh
+   APPLE_SIGNING_IDENTITY="Hearth Local Signing" npm run tauri build -- --bundles app
+   ```
+
+3. After the first signed build, remove the old Hearth entry from Full Disk Access with **−** and add the new app with **+**. Later signed builds keep the permission.
+
+The certificate stays in your keychain and only signs apps for your own Mac.
+
 ## Use
 
 Choose **Add server**, pick the project folder, and enter a foreground command such as `npm run dev`. Port policies:
@@ -35,6 +54,8 @@ Choose **Add server**, pick the project folder, and enter a foreground command s
 - **Automatic**: the server picks its port and Hearth follows it. Put `$PORT` in the command to have Hearth assign a free one.
 - **Fixed**: the server must listen on the given port.
 - **Process only**: track the process, no URL.
+
+Hearth passes its port as the `PORT` environment variable, which many tools ignore. The form checks the command against the port policy: it blocks a command whose port contradicts the fixed port, and suggests the edit for tools that need the port as a flag (uvicorn, Vite, Flask, Django and others) or for npm flags written before `--`. It never changes the command without a click, so the saved command is what runs.
 
 ## Connect agents (macOS)
 
@@ -58,6 +79,7 @@ The MCP tab shows agent activity. Switch **Agent access** off there to block age
 ## Test
 
 ```sh
+npm test                         # form checks
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 python3 scripts/test-bridge.py   # needs the release build
 ```
